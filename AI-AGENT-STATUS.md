@@ -7,18 +7,18 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-apt-cacher-ng
-- **Description:** APT package-cache daemon — pull-through proxy for Debian repositories with local .deb cache, IPv6/IPv4 listener, preseed-able config
+- **Description:** APT package-cache daemon — pull-through proxy for Debian repositories with local .deb cache, IPv6/IPv4 listener, noninteractive config
 - **Implementation:** Rust — 6 source file(s), ~1693 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** chore: scaffold SigmaOS-apt-cacher-ng component (2026-12-25)
-- **Working tree:** 15 uncommitted change(s)
+- **Last commit:** chore: regenerate maintenance skills from live repo state (2026-12-25)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cacher-ng.git
 - **Unpushed commits:** 0
-- **Registry:** NOT in COMPONENTS.toml
+- **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** **MISSING** `tools-sigmaos.sh`
 - **Provides:** apt-cacher, package-cache, apt-proxy
 - **Depends on:** SigmaOS-apt
