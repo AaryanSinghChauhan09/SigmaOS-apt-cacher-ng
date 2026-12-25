@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-apt-cacher-ng"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "APT package-cache daemon — pull-through proxy for Debian repositories with local .deb cache, IPv6/IPv4 listener, preseed-able config"
+description = "APT package-cache daemon — pull-through proxy for Debian repositories with local .deb cache, IPv6/IPv4 listener, noninteractive config"
 upstream = []
 
 [contract]
-provides = ["apt-cacher","package-cache" "apt-proxy"]
-depends_on = []
+provides = ["apt-cacher", "package-cache", "apt-proxy"]
+depends_on = ["SigmaOS-apt"]
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "13 AAA lib tests + 4 CLI integration tests; fmt/clippy clean; e2e verified (remap fetch -> MISS store -> HIT serve against local upstream)"
+next_milestone = "Range/206 partial responses, cache expiry sweeper, stats/monitoring endpoint, preseed integration with SigmaOS-ISO"
