@@ -14,8 +14,8 @@ Use this skill whenever modifying `SigmaOS-apt-cacher-ng` code, manifests, tests
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
 - **Provides:** `apt-cacher`, `package-cache`, `apt-proxy`
 - **Depends On:** `SigmaOS-apt`
-- **Test Evidence:** 13 AAA lib tests + 4 CLI integration tests; fmt/clippy clean; e2e verified (remap fetch -> MISS store -> HIT serve against local upstream)
-- **Next Milestone:** Range/206 partial responses, cache expiry sweeper, stats/monitoring endpoint, preseed integration with SigmaOS-ISO
+- **Test Evidence:** 15 AAA lib tests + 5 CLI integration tests; fmt/clippy clean; HTTP `Range` (`206`/`416`), `sweep` expiry (`--dry-run`/`--json`), `/_stats` + `/acng-report.html`, e2e remap fetch -> MISS store -> HIT serve
+- **Next Milestone:** `SigmaOS-pkgs-deb` container build integration (`SIGMAOS_APT_PROXY` already wired in `SigmaOS-ISO`)
 
 ## 2. Source of Truth
 
@@ -30,7 +30,7 @@ Use this skill whenever modifying `SigmaOS-apt-cacher-ng` code, manifests, tests
 - **SigmaOS Core Mandates:**
   - **No Demo & No Stub:** ship real, tested code; never leave `todo!()` or dummy outputs.
   - **SigmaOS Identity Only:** never leak upstream/external project names into shipped code, comments, or UI. Maintain `GPL-3.0-or-later`.
-  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Interface Segregation, Separation of Mechanism & Policy, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
+  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion, Separation of Mechanism & Policy, Law of Demeter, CQS/CQRS, Composition over Inheritance, Gall's Law, Power of Ten, Deutsch Limit, Rule of Three, Boy Scout Rule, FIRST + AAA, Zero-Copy streaming, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
   - **Git & Security Hygiene:** single `main` branch (feature branches only for isolated tests, merged after passing), zero hardcoded secrets, no stale tags/releases.
 - **Domain-Specific Rules:**
   - Validate package names, versions, architectures, and archive paths; reject `/` or `..` path traversal and untrusted symlinks.
