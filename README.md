@@ -1,8 +1,8 @@
 # SigmaOS-apt-cacher-ng
 
-- **Description:** APT package-cache daemon — pull-through proxy for Debian repositories with local .deb cache, IPv6/IPv4 listener, preseed-able config
+- **Description:** APT package-cache daemon — pull-through proxy for Debian repositories with local .deb cache, IPv6/IPv4 listener, noninteractive config
 - **Language:** rust · **Maturity:** Beta
-- **Implementation:** Rust crate — 5 source file(s), ~1627 non-empty LOC
+- **Implementation:** Rust crate — 5 source file(s), ~2031 non-empty LOC
 - **Tests:** `tests/` present
 - **Provides:** `apt-cacher`, `package-cache`, `apt-proxy`
 - **Depends on:** `SigmaOS-apt`
@@ -55,3 +55,7 @@ rather than hand-editing._
 - [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS) — fleet connector & registry
 - [SigmaOS-meta](https://github.com/AaryanSinghChauhan09/SigmaOS-meta) — fleet status & agent guide
 - [SigmaOS-ISO](https://github.com/AaryanSinghChauhan09/SigmaOS-ISO) — bootable images + installers
+
+## Depends on
+
+- [SigmaOS-apt](https://github.com/AaryanSinghChauhan09/SigmaOS-apt) — declared dependency
