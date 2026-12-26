@@ -365,6 +365,72 @@ impl Cache {
         let _ = fs::remove_file(self.meta_path(&obj));
         Ok(true)
     }
+
+    /// Walk `cache_dir` and remove entries older than `max_age` (or inspect if `dry_run`).
+    pub fn sweep_expired(&self, dry_run: bool) -> Result<SweepReport, CacheError> {
+        let mut report = SweepReport {
+            scanned: 0,
+            removed: 0,
+            bytes_reclaimed: 0,
+            dry_run,
+        };
+        if !self.root.exists() {
+            return Ok(report);
+        }
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            let entries = fs::read_dir(&dir).map_err(|source| CacheError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            for item in entries.flatten() {
+                let p = item.path();
+                if item.file_name() == ".scratch" {
+                    continue;
+                }
+                let Ok(ft) = item.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some("acngmeta") {
+                    report.scanned += 1;
+                    let body_path = p.with_extension("");
+                    let body_len = fs::metadata(&body_path).map(|m| m.len()).unwrap_or(0);
+                    let expired = fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|s| Meta::from_json(&s))
+                        .map(|m| !self.is_fresh(&m))
+                        .unwrap_or(true);
+                    if expired || !body_path.exists() {
+                        report.removed += 1;
+                        report.bytes_reclaimed += body_len;
+                        if !dry_run {
+                            let _ = fs::remove_file(&body_path);
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Summary of a cache expiry sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Total cached objects inspected.
+    pub scanned: usize,
+    /// Expired objects removed (or would be removed in dry-run).
+    pub removed: usize,
+    /// Total bytes reclaimed (or reclaimable in dry-run).
+    pub bytes_reclaimed: u64,
+    /// Whether no files were deleted.
+    pub dry_run: bool,
 }
 
 #[cfg(test)]
@@ -456,5 +522,54 @@ mod tests {
         let back = Meta::from_json(&j).unwrap();
         // Assert
         assert_eq!(m, back);
+    }
+
+    #[test]
+    fn sweep_expired_respects_dry_run_and_removes_stale() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("acng-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            cache_dir: dir.clone(),
+            max_age_secs: 0,
+            ..Config::default()
+        };
+        let cache = Cache::new(&cfg);
+        let src = dir.join("old.deb");
+        fs::write(&src, b"1234567890").unwrap();
+        let e = cache
+            .put(
+                "http://deb.debian.org/debian/pool/main/a/old.deb",
+                &src,
+                &StoreAttrs {
+                    status: 200,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    date: None,
+                },
+            )
+            .unwrap();
+        // Force fetched_at into the past so max_age_secs=0 definitely expires it
+        let meta_path = e.path.with_extension("deb.acngmeta");
+        let old_meta = Meta {
+            fetched_at: 1,
+            ..e.meta.clone()
+        };
+        fs::write(&meta_path, old_meta.to_json()).unwrap();
+
+        // Act
+        let dry = cache.sweep_expired(true).unwrap();
+        let real = cache.sweep_expired(false).unwrap();
+
+        // Assert
+        assert_eq!(dry.scanned, 1);
+        assert_eq!(dry.removed, 1);
+        assert_eq!(dry.bytes_reclaimed, 10);
+        assert!(dry.dry_run);
+        assert_eq!(real.removed, 1);
+        assert!(!real.dry_run);
+        assert!(!e.path.exists());
     }
 }

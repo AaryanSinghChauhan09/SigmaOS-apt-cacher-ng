@@ -7,9 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -54,6 +55,15 @@ pub struct Response {
 pub enum Body {
     /// Stream this file.
     File(PathBuf),
+    /// Stream a byte slice `[offset .. offset + len)` from a file.
+    FileRange {
+        /// Backing file path.
+        path: PathBuf,
+        /// Byte offset to seek to.
+        offset: u64,
+        /// Number of bytes to stream.
+        len: u64,
+    },
     /// Inline bytes (errors, tiny replies).
     Inline(Vec<u8>),
     /// No body.
@@ -199,6 +209,58 @@ fn collect_headers(lines: &[&str], out: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Runtime cache traffic counters.
+#[derive(Debug, Default)]
+pub struct Stats {
+    /// Fresh cache hits.
+    pub hits: AtomicU64,
+    /// Cache misses fetched upstream.
+    pub misses: AtomicU64,
+    /// Conditional revalidations (304/refreshed).
+    pub revalidated: AtomicU64,
+    /// HTTP 206 Partial Content responses served.
+    pub partial_responses: AtomicU64,
+    /// Total payload bytes served to clients.
+    pub bytes_served: AtomicU64,
+}
+
+/// Snapshot of runtime cache counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsSnapshot {
+    /// Fresh cache hits.
+    pub hits: u64,
+    /// Cache misses fetched upstream.
+    pub misses: u64,
+    /// Conditional revalidations.
+    pub revalidated: u64,
+    /// HTTP 206 Partial Content responses served.
+    pub partial_responses: u64,
+    /// Total payload bytes served.
+    pub bytes_served: u64,
+}
+
+impl Stats {
+    fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            revalidated: self.revalidated.load(Ordering::Relaxed),
+            partial_responses: self.partial_responses.load(Ordering::Relaxed),
+            bytes_served: self.bytes_served.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl StatsSnapshot {
+    /// Render stats as JSON.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"hits\":{},\"misses\":{},\"revalidated\":{},\"partial_responses\":{},\"bytes_served\":{}}}",
+            self.hits, self.misses, self.revalidated, self.partial_responses, self.bytes_served
+        )
+    }
+}
+
 /// The proxy engine: cache + fetcher + config.
 pub struct Proxy {
     /// Cache store.
@@ -207,6 +269,8 @@ pub struct Proxy {
     pub fetcher: Box<dyn Fetcher>,
     /// Config snapshot.
     pub cfg: Config,
+    /// Runtime traffic statistics.
+    pub stats: Stats,
 }
 
 impl Proxy {
@@ -217,7 +281,13 @@ impl Proxy {
             cache,
             fetcher,
             cfg,
+            stats: Stats::default(),
         }
+    }
+
+    /// Return a snapshot of runtime statistics.
+    pub fn stats(&self) -> StatsSnapshot {
+        self.stats.snapshot()
     }
 
     /// Resolve the effective upstream URL for a request target,
@@ -257,6 +327,39 @@ impl Proxy {
         if req.method != "GET" && req.method != "HEAD" {
             return Response::simple(405, "Method Not Allowed", "only GET/HEAD supported\n");
         }
+        let head_only = req.method == "HEAD";
+        if req.target == "/_stats" {
+            let body = self.stats().to_json();
+            return Response {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: Body::Inline(body.into_bytes()),
+                head_only,
+            };
+        }
+        if req.target == "/acng-report.html" {
+            let s = self.stats();
+            let html = format!(
+                "<!doctype html><html><head><title>SigmaOS APT Cache Report</title></head>\
+                 <body><h1>SigmaOS APT Cache</h1><ul>\
+                 <li>Hits: {}</li><li>Misses: {}</li><li>Revalidated: {}</li>\
+                 <li>Partial (206): {}</li><li>Bytes served: {}</li>\
+                 </ul></body></html>\n",
+                s.hits, s.misses, s.revalidated, s.partial_responses, s.bytes_served
+            );
+            return Response {
+                status: 200,
+                reason: "OK",
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                )],
+                body: Body::Inline(html.into_bytes()),
+                head_only,
+            };
+        }
+
         let url = match self.upstream_url(req) {
             Ok(u) => u,
             Err(e) => return Response::simple(400, "Bad Request", &format!("{e}\n")),
@@ -264,7 +367,11 @@ impl Proxy {
         if !self.host_allowed(&url) {
             return Response::simple(403, "Forbidden", "host not in AllowedHosts\n");
         }
-        let head_only = req.method == "HEAD";
+        let range_hdr = if head_only {
+            None
+        } else {
+            req.headers.get("range").map(String::as_str)
+        };
 
         // Cache lookup.
         let cached = match self.cache.get(&url) {
@@ -276,15 +383,17 @@ impl Proxy {
 
         if let Some(entry) = &cached {
             if self.cache.is_fresh(&entry.meta) {
-                return self.serve_cached(entry, 200, "HIT", head_only);
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                return self.serve_cached(entry, 200, "HIT", head_only, range_hdr);
             }
             // Stale: conditional revalidation.
-            match self.revalidate(&url, entry, head_only) {
+            match self.revalidate(&url, entry, head_only, range_hdr) {
                 Ok(resp) => return resp,
                 Err(e) => {
                     // Upstream unreachable: serve stale rather than fail
                     // (apt-cacher-ng stale-if-error posture).
-                    let mut r = self.serve_cached(entry, 200, "STALE", head_only);
+                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                    let mut r = self.serve_cached(entry, 200, "STALE", head_only, range_hdr);
                     r.headers.push((
                         "X-ACNG-Warning".to_string(),
                         format!("revalidate failed: {e}"),
@@ -295,10 +404,11 @@ impl Proxy {
         }
 
         // Cache miss: fetch and store.
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
         match self.fetcher.fetch(&url, &[]) {
             Ok(f) if f.status == 200 => {
                 match self.store_fetched(&url, &f) {
-                    Ok(entry) => self.serve_cached(&entry, 200, "MISS", head_only),
+                    Ok(entry) => self.serve_cached(&entry, 200, "MISS", head_only, range_hdr),
                     Err(e) => {
                         // Store failed — still serve the fetched body.
                         let mut headers = origin_headers(&f.headers);
@@ -330,7 +440,13 @@ impl Proxy {
         }
     }
 
-    fn revalidate(&self, url: &str, entry: &Entry, head_only: bool) -> Result<Response, String> {
+    fn revalidate(
+        &self,
+        url: &str,
+        entry: &Entry,
+        head_only: bool,
+        range_hdr: Option<&str>,
+    ) -> Result<Response, String> {
         let mut cond = Vec::new();
         if let Some(et) = &entry.meta.etag {
             cond.push(("If-None-Match".to_string(), et.clone()));
@@ -352,11 +468,13 @@ impl Proxy {
                     date: entry.meta.date.clone(),
                 },
             );
-            return Ok(self.serve_cached(entry, 304, "REVALIDATED", head_only));
+            self.stats.revalidated.fetch_add(1, Ordering::Relaxed);
+            return Ok(self.serve_cached(entry, 304, "REVALIDATED", head_only, None));
         }
         if f.status == 200 {
             let new_entry = self.store_fetched(url, &f).map_err(|e| e.to_string())?;
-            return Ok(self.serve_cached(&new_entry, 200, "REFRESHED", head_only));
+            self.stats.revalidated.fetch_add(1, Ordering::Relaxed);
+            return Ok(self.serve_cached(&new_entry, 200, "REFRESHED", head_only, range_hdr));
         }
         // Other statuses: pass through.
         Ok(Response {
@@ -386,7 +504,14 @@ impl Proxy {
         )
     }
 
-    fn serve_cached(&self, entry: &Entry, status: u16, via: &str, head_only: bool) -> Response {
+    fn serve_cached(
+        &self,
+        entry: &Entry,
+        status: u16,
+        via: &str,
+        head_only: bool,
+        range_hdr: Option<&str>,
+    ) -> Response {
         let mut headers = Vec::new();
         if let Some(ct) = &entry.meta.content_type {
             headers.push(("Content-Type".to_string(), ct.clone()));
@@ -397,10 +522,52 @@ impl Proxy {
         if let Some(lm) = &entry.meta.last_modified {
             headers.push(("Last-Modified".to_string(), lm.clone()));
         }
-        if let Ok(len) = fs::metadata(&entry.path).map(|m| m.len()) {
-            headers.push(("Content-Length".to_string(), len.to_string()));
-        }
+        headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
         headers.push(("X-ACNG-Cache".to_string(), via.to_string()));
+
+        let total_len = fs::metadata(&entry.path).map(|m| m.len()).ok();
+        if status == 200 {
+            if let (Some(rh), Some(total)) = (range_hdr, total_len) {
+                if let Some((start, end)) = parse_byte_range(rh, total) {
+                    let slice_len = end - start + 1;
+                    headers.push(("Content-Length".to_string(), slice_len.to_string()));
+                    headers.push((
+                        "Content-Range".to_string(),
+                        format!("bytes {start}-{end}/{total}"),
+                    ));
+                    self.stats.partial_responses.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .bytes_served
+                        .fetch_add(slice_len, Ordering::Relaxed);
+                    return Response {
+                        status: 206,
+                        reason: reason_for(206),
+                        headers,
+                        body: Body::FileRange {
+                            path: entry.path.clone(),
+                            offset: start,
+                            len: slice_len,
+                        },
+                        head_only,
+                    };
+                }
+                headers.push(("Content-Range".to_string(), format!("bytes */{total}")));
+                return Response {
+                    status: 416,
+                    reason: reason_for(416),
+                    headers,
+                    body: Body::Empty,
+                    head_only: false,
+                };
+            }
+        }
+
+        if let Some(len) = total_len {
+            headers.push(("Content-Length".to_string(), len.to_string()));
+            if status != 304 && !head_only {
+                self.stats.bytes_served.fetch_add(len, Ordering::Relaxed);
+            }
+        }
         Response {
             status,
             reason: reason_for(status),
@@ -413,6 +580,44 @@ impl Proxy {
             head_only,
         }
     }
+}
+
+/// Parse an HTTP `Range: bytes=...` header against `total_len`.
+/// Returns inclusive `(start, end)` if satisfiable, or `None` for 416.
+pub fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    // Reject multi-range for simplicity; single range covers all APT resume needs.
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = a.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if b.is_empty() {
+        total_len - 1
+    } else {
+        let e: u64 = b.parse().ok()?;
+        if e < start {
+            return None;
+        }
+        e.min(total_len - 1)
+    };
+    Some((start, end))
 }
 
 trait WithNote {
@@ -452,6 +657,7 @@ fn reason_for(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         _ => "Status",
@@ -524,6 +730,7 @@ fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), String>
     // Determine body length for File bodies.
     let file_len = match &resp.body {
         Body::File(p) => fs::metadata(p).ok().map(|m| m.len()),
+        Body::FileRange { len, .. } => Some(*len),
         Body::Inline(b) => Some(b.len() as u64),
         Body::Empty => Some(0),
     };
@@ -543,6 +750,13 @@ fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), String>
         Body::File(p) => {
             let mut f = fs::File::open(p).map_err(|e| e.to_string())?;
             std::io::copy(&mut f, stream).map_err(|e| e.to_string())?;
+        }
+        Body::FileRange { path, offset, len } => {
+            let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+            f.seek(SeekFrom::Start(*offset))
+                .map_err(|e| e.to_string())?;
+            let mut limited = f.take(*len);
+            std::io::copy(&mut limited, stream).map_err(|e| e.to_string())?;
         }
         Body::Inline(b) => stream.write_all(b).map_err(|e| e.to_string())?,
         Body::Empty => {}
@@ -741,5 +955,49 @@ mod tests {
             proxy.handle(&req("/x", Some("deb.debian.org"))).status,
             404 // allowed through; fake fetcher has no fixture → upstream 404 pass-through
         );
+    }
+
+    #[test]
+    fn range_206_416_and_stats_endpoint() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("acng-rng-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fxdir = dir.join("fx");
+        fs::create_dir_all(&fxdir).unwrap();
+        let url = "http://deb.debian.org/debian/pool/pkg.deb";
+        let f = FakeFetcher::new(fxdir).with(url, 200, b"0123456789");
+        let proxy = test_proxy(&dir, f);
+
+        // Act
+        let r_full = proxy.handle(&req(url, None));
+        let mut r_part_req = req(url, None);
+        r_part_req
+            .headers
+            .insert("range".to_string(), "bytes=2-5".to_string());
+        let r_part = proxy.handle(&r_part_req);
+        let mut r_bad_req = req(url, None);
+        r_bad_req
+            .headers
+            .insert("range".to_string(), "bytes=99-120".to_string());
+        let r_bad = proxy.handle(&r_bad_req);
+        let stats_resp = proxy.handle(&req("/_stats", None));
+
+        // Assert
+        assert_eq!(r_full.status, 200);
+        assert_eq!(r_part.status, 206);
+        assert!(r_part
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Range" && v == "bytes 2-5/10"));
+        assert_eq!(r_bad.status, 416);
+        assert_eq!(stats_resp.status, 200);
+        let stats_body = match stats_resp.body {
+            Body::Inline(b) => String::from_utf8(b).unwrap(),
+            _ => panic!("expected inline stats json"),
+        };
+        assert!(stats_body.contains("\"misses\":1"));
+        assert!(stats_body.contains("\"hits\":2"));
+        assert!(stats_body.contains("\"partial_responses\":1"));
+        assert_eq!(parse_byte_range("bytes=-4", 10), Some((6, 9)));
     }
 }

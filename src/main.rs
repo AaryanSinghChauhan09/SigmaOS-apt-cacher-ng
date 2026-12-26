@@ -1,5 +1,6 @@
 //! sigmaos-apt-cacher-ng — APT pull-through cache daemon.
 
+use sigmaos_apt_cacher_ng_lib::cache::Cache;
 use sigmaos_apt_cacher_ng_lib::config::load_config;
 use sigmaos_apt_cacher_ng_lib::proxy::{serve, CurlFetcher, Proxy};
 use sigmaos_apt_cacher_ng_lib::VERSION;
@@ -12,7 +13,7 @@ const PROG: &str = "sigmaos-apt-cacher-ng";
 const DEFAULT_CONFIG: &str = "/etc/sigmaos/apt-cacher-ng.conf";
 
 fn usage() -> &'static str {
-    "Usage:\n  sigmaos-apt-cacher-ng serve [options]     run the cache daemon\n  sigmaos-apt-cacher-ng check [--config f]    validate config, print summary\n\nOptions:\n  --config <path>    config file (default /etc/sigmaos/apt-cacher-ng.conf)\n  --bind <addr>      override BindAddress\n  --port <n>         override Port\n  --cache-dir <dir>  override CacheDir\n  --foreground       log to stderr (default)\n  -h, --help         this help\n  -V, --version      version\n"
+    "Usage:\n  sigmaos-apt-cacher-ng serve [options]     run the cache daemon\n  sigmaos-apt-cacher-ng check [--config f]    validate config, print summary\n  sigmaos-apt-cacher-ng sweep [options]     expire cached objects past MaxAge\n\nOptions:\n  --config <path>    config file (default /etc/sigmaos/apt-cacher-ng.conf)\n  --bind <addr>      override BindAddress\n  --port <n>         override Port\n  --cache-dir <dir>  override CacheDir\n  --dry-run          report expired entries without deleting (sweep)\n  --json             emit JSON summary (sweep)\n  --foreground       log to stderr (default)\n  -h, --help         this help\n  -V, --version      version\n"
 }
 
 struct ServeOpts {
@@ -20,6 +21,8 @@ struct ServeOpts {
     bind: Option<String>,
     port: Option<u16>,
     cache_dir: Option<PathBuf>,
+    dry_run: bool,
+    json: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<ServeOpts, String> {
@@ -28,6 +31,8 @@ fn parse_opts(args: &[String]) -> Result<ServeOpts, String> {
         bind: None,
         port: None,
         cache_dir: None,
+        dry_run: false,
+        json: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -56,6 +61,8 @@ fn parse_opts(args: &[String]) -> Result<ServeOpts, String> {
                 ));
             }
             "--foreground" => {}
+            "--dry-run" => o.dry_run = true,
+            "--json" => o.json = true,
             "-h" | "--help" => return Err("__help".to_string()),
             "-V" | "--version" => return Err("__version".to_string()),
             s => return Err(format!("unknown option: {s}")),
@@ -80,7 +87,7 @@ fn main() -> ExitCode {
         println!("{PROG} {VERSION}");
         return ExitCode::SUCCESS;
     }
-    if !matches!(sub, "serve" | "check") {
+    if !matches!(sub, "serve" | "check" | "sweep") {
         eprintln!("{PROG}: unknown command '{sub}'\n{}", usage());
         return ExitCode::from(2);
     }
@@ -128,6 +135,30 @@ fn main() -> ExitCode {
         println!("  remaps:    {}", cfg.remap.len());
         println!("  warnings:  {}", cfg.warnings.len());
         return ExitCode::SUCCESS;
+    }
+
+    if sub == "sweep" {
+        let cache = Cache::new(&cfg);
+        return match cache.sweep_expired(opts.dry_run) {
+            Ok(rep) => {
+                if opts.json {
+                    println!(
+                        "{{\"scanned\":{},\"removed\":{},\"bytes_reclaimed\":{},\"dry_run\":{}}}",
+                        rep.scanned, rep.removed, rep.bytes_reclaimed, rep.dry_run
+                    );
+                } else {
+                    println!(
+                        "{PROG}: sweep scanned={} removed={} bytes_reclaimed={} dry_run={}",
+                        rep.scanned, rep.removed, rep.bytes_reclaimed, rep.dry_run
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{PROG}: sweep failed: {e}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     // serve

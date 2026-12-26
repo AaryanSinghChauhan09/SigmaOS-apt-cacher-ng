@@ -64,3 +64,26 @@ fn invalid_port_config_fails() {
     // Assert
     assert!(!out.status.success());
 }
+
+#[test]
+fn sweep_empty_cache_reports_json() {
+    // Arrange
+    let dir = std::env::temp_dir().join(format!("acng-sweep-it-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Act
+    let out = bin()
+        .args([
+            "sweep",
+            "--cache-dir",
+            dir.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    // Assert
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("\"dry_run\":true"));
+    assert!(s.contains("\"scanned\":0"));
+}
