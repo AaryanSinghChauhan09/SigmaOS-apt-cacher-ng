@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: apt package download cache proxy
- apt package download cache proxy
+ SigmaOS component: apt package download cache proxy
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
