@@ -1,6 +1,7 @@
 ## SigmaOS-apt-cacher-ng
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-apt-cacher-ng — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-apt-cacher-ng — Regression Matrix
 - [SIGMAOS-APT-CACHER-NG_Wiki](SIGMAOS-APT-CACHER-NG_Wiki.md) — SigmaOS-SigmaOS-apt-cacher-ng Component Wiki
 
