@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-apt-cacher-ng — APT pull-through cache daemon.
 
 use sigmaos_apt_cacher_ng_lib::cache::Cache;
